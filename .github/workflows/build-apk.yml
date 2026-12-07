@@ -1,0 +1,97 @@
+name: Build Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag to publish a GitHub Release (e.g. v1.0.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Check Flutter version
+        run: flutter --version
+
+      - name: Generate Android platform files
+        run: |
+          flutter create . --platforms=android --org com.galib.phino --project-name fs_by_gal1b
+          rm -rf test
+
+      - name: Configure AndroidManifest permissions
+        run: python3 scripts/configure_android.py
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        run: flutter analyze --no-fatal-infos
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Prepare Phino.apk artifact
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk Phino.apk
+          ls -lh Phino.apk
+          sha256sum Phino.apk | tee Phino.apk.sha256
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Phino-apk
+          path: |
+            Phino.apk
+            Phino.apk.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          SHA="$(cut -d' ' -f1 Phino.apk.sha256)"
+          {
+            echo "## PHINO ${TAG} (Android APK)"
+            echo ""
+            echo "Cross-platform Wi-Fi local file sharing app built with Flutter."
+            echo ""
+            echo "### Installation"
+            echo "1. Download **Phino.apk** on your Android device."
+            echo "2. Open the APK file and allow installation from unknown sources if prompted."
+            echo "3. Ensure both sending and receiving devices are on the same Wi-Fi network."
+            echo ""
+            echo "### Checksum (SHA-256)"
+            echo "\`${SHA}\`  \`Phino.apk\`"
+          } > release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Phino.apk --clobber
+          else
+            gh release create "$TAG" Phino.apk --target "${GITHUB_SHA}" --title "PHINO ${TAG}" --notes-file release-notes.md
+          fi
