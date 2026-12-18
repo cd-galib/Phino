@@ -7,7 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Tag to publish a GitHub Release (e.g. v1.0.0)'
+        description: 'Tag to publish a GitHub Release (e.g. v1.0.1)'
+        required: false
+        default: ''
+      release_notes:
+        description: 'Optional release notes (e.g. fixed some mejor bugs)'
         required: false
         default: ''
 
@@ -20,6 +24,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -41,7 +47,7 @@ jobs:
           flutter create . --platforms=android --org com.galib.phino --project-name fs_by_gal1b
           rm -rf test
 
-      - name: Configure AndroidManifest permissions
+      - name: Configure Android project and permissions
         run: python3 scripts/configure_android.py
 
       - name: Install Dart dependencies
@@ -77,21 +83,31 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           SHA="$(cut -d' ' -f1 Phino.apk.sha256)"
+          NOTES="${{ inputs.release_notes }}"
+          if [ -z "$NOTES" ]; then
+            NOTES="$(git tag -l --format='%(contents)' "$TAG" | sed '/^-----BEGIN PGP SIGNATURE-----/,$d' | awk '{$1=$1};1' | paste -sd '\n' -)"
+          fi
           {
             echo "## PHINO ${TAG} (Android APK)"
             echo ""
+            if [ -n "$NOTES" ]; then
+              echo "### What's Changed"
+              echo "${NOTES}"
+              echo ""
+            fi
             echo "Cross-platform Wi-Fi local file sharing app built with Flutter."
             echo ""
             echo "### Installation"
             echo "1. Download **Phino.apk** on your Android device."
             echo "2. Open the APK file and allow installation from unknown sources if prompted."
-            echo "3. Ensure both sending and receiving devices are on the same Wi-Fi network."
+            echo "3. Ensure both sending and receiving devices are on the same Wi-Fi network or hotspot."
             echo ""
             echo "### Checksum (SHA-256)"
             echo "\`${SHA}\`  \`Phino.apk\`"
           } > release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" Phino.apk --clobber
+            gh release edit "$TAG" --title "PHINO ${TAG}" --notes-file release-notes.md
           else
             gh release create "$TAG" Phino.apk --target "${GITHUB_SHA}" --title "PHINO ${TAG}" --notes-file release-notes.md
           fi
