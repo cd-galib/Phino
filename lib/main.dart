@@ -1,12 +1,10 @@
-// PHINO - File Sharing App | by Galib
+// PHINO - File Sharing Host & Web Portal | by Galib
 // Built with Flutter — Android, iOS & Desktop
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:device_info_plus/device_info_plus.dart';
-import 'package:dio/dio.dart';
-import 'package:dio/io.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -19,13 +17,9 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart' as shelf_router;
 
-// Local WiFi server & discovery ports | by Galib
+// Default local HTTP server port | by Galib
 const int kServerPort = 8765;
-const int kDiscoveryPort = 8766;
-final String _kAppSessionId =
-    '${identityHashCode(Object())}_${DateTime.now().microsecondsSinceEpoch}';
 
-// App entry point | by Galib
 void main() {
   runApp(const FileShareApp());
 }
@@ -53,20 +47,10 @@ class FileShareApp extends StatelessWidget {
 }
 
 // ─────────────────────────────────────────────
-// Network & File Helpers
+// Android Native Helpers
 // ─────────────────────────────────────────────
 class _AndroidNetworkBridge {
   static const MethodChannel _channel = MethodChannel('com.galib.phino/network');
-
-  static Future<bool> bindToWifi() async {
-    if (!Platform.isAndroid) return false;
-    try {
-      final result = await _channel.invokeMethod<bool>('bindToWifi');
-      return result ?? false;
-    } catch (_) {
-      return false;
-    }
-  }
 
   static Future<void> unbindNetwork() async {
     if (!Platform.isAndroid) return;
@@ -75,17 +59,17 @@ class _AndroidNetworkBridge {
     } catch (_) {}
   }
 
-  static Future<void> acquireMulticastLock() async {
+  static Future<void> acquireWifiLock() async {
     if (!Platform.isAndroid) return;
     try {
-      await _channel.invokeMethod<bool>('acquireMulticastLock');
+      await _channel.invokeMethod<bool>('acquireWifiLock');
     } catch (_) {}
   }
 
-  static Future<void> releaseMulticastLock() async {
+  static Future<void> releaseWifiLock() async {
     if (!Platform.isAndroid) return;
     try {
-      await _channel.invokeMethod<bool>('releaseMulticastLock');
+      await _channel.invokeMethod<bool>('releaseWifiLock');
     } catch (_) {}
   }
 
@@ -157,42 +141,35 @@ class _LocalIpEntry {
   const _LocalIpEntry({required this.ip, required this.iface});
 }
 
-class _ParsedEndpoint {
-  final String host;
-  final int port;
-
-  const _ParsedEndpoint({required this.host, required this.port});
-
-  String get baseUrl => host.contains(':') ? 'http://[$host]:$port' : 'http://$host:$port';
-}
-
-class _DiscoveredPeer {
-  final String ip;
-  final int port;
-  final String device;
-  final int fileCount;
-  final DateTime lastSeen;
-
-  const _DiscoveredPeer({
-    required this.ip,
-    required this.port,
-    required this.device,
-    required this.fileCount,
-    required this.lastSeen,
-  });
-}
-
 class _SharedFileEntry {
+  final String id;
   final String name;
   final int size;
   final String? path;
   final Uint8List? bytes;
 
   const _SharedFileEntry({
+    required this.id,
     required this.name,
     required this.size,
     this.path,
     this.bytes,
+  });
+}
+
+class _ReceivedFileEntry {
+  final String name;
+  final int size;
+  final String displayPath;
+  final String? filePath;
+  final String? contentUri;
+
+  const _ReceivedFileEntry({
+    required this.name,
+    required this.size,
+    required this.displayPath,
+    this.filePath,
+    this.contentUri,
   });
 }
 
@@ -207,18 +184,6 @@ bool _isPrivateIpv4(String ip) {
   if (a == 10) return true;
   if (a == 192 && b == 168) return true;
   if (a == 172 && b >= 16 && b <= 31) return true;
-  return false;
-}
-
-bool _isPrivateLanHost(String host) {
-  final lower = host.toLowerCase();
-  if (_isPrivateIpv4(lower)) return true;
-  if (lower.startsWith('127.') || lower == 'localhost' || lower.endsWith('.local')) {
-    return true;
-  }
-  if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) {
-    return true;
-  }
   return false;
 }
 
@@ -283,7 +248,8 @@ Future<List<_LocalIpEntry>> _discoverLocalIps() async {
     final candidate = _LocalIpEntry(ip: cleanIp, iface: iface);
     final existing = byIp[cleanIp];
     if (existing == null ||
-        _scoreIpEntry(candidate, wifiIpHint) < _scoreIpEntry(existing, wifiIpHint)) {
+        _scoreIpEntry(candidate, wifiIpHint) <
+            _scoreIpEntry(existing, wifiIpHint)) {
       byIp[cleanIp] = candidate;
     }
   }
@@ -310,52 +276,18 @@ Future<List<_LocalIpEntry>> _discoverLocalIps() async {
   }
 
   final sorted = byIp.values.toList()
-    ..sort((a, b) => _scoreIpEntry(a, wifiIpHint).compareTo(_scoreIpEntry(b, wifiIpHint)));
+    ..sort((a, b) =>
+        _scoreIpEntry(a, wifiIpHint).compareTo(_scoreIpEntry(b, wifiIpHint)));
   return sorted;
 }
 
-_ParsedEndpoint? _parseEndpoint(String rawInput) {
-  final trimmed = rawInput.trim();
-  if (trimmed.isEmpty) return null;
-
-  final withScheme =
-      trimmed.contains('://') ? trimmed : 'http://$trimmed';
-  final uri = Uri.tryParse(withScheme);
-  if (uri == null || uri.host.isEmpty) return null;
-
-  final port = uri.hasPort && uri.port > 0 && uri.port <= 65535
-      ? uri.port
-      : kServerPort;
-  return _ParsedEndpoint(host: uri.host, port: port);
-}
-
-Dio _createLocalDio({
-  Duration receiveTimeout = const Duration(minutes: 30),
-}) {
-  final dio = Dio(
-    BaseOptions(
-      connectTimeout: const Duration(seconds: 8),
-      receiveTimeout: receiveTimeout,
-    ),
-  );
-  dio.httpClientAdapter = IOHttpClientAdapter(
-    createHttpClient: () {
-      final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 8);
-      client.findProxy = (uri) => 'DIRECT';
-      return client;
-    },
-  );
-  return dio;
-}
-
-String _sanitizeFileName(String rawName, int fallbackIndex) {
+String _sanitizeFileName(String rawName, String fallbackPrefix) {
   final normalized = rawName.replaceAll('\\', '/');
   var base = p.basename(normalized).trim();
   base = base.replaceAll(RegExp(r'[\x00-\x1F\x7F<>:"/\\|?*]'), '_');
   base = base.replaceAll(RegExp(r'^\.+'), '');
   if (base.isEmpty || base == '.' || base == '..') {
-    return 'file_$fallbackIndex';
+    return '${fallbackPrefix}_${DateTime.now().millisecondsSinceEpoch}';
   }
   return base;
 }
@@ -400,35 +332,6 @@ Future<String> _uniqueFilePath(String directoryPath, String fileName) async {
   return candidate;
 }
 
-String _formatDioError(Object error) {
-  if (error is TimeoutException) {
-    return 'Connection timed out. Check both devices are on the same Wi-Fi/hotspot and turn off VPN.';
-  }
-  if (error is DioException) {
-    if (error.type == DioExceptionType.connectionTimeout ||
-        error.type == DioExceptionType.receiveTimeout ||
-        error.type == DioExceptionType.sendTimeout) {
-      return 'Connection timed out. Make sure both devices are on the same Wi-Fi or hotspot.';
-    }
-    final inner = error.error;
-    if (inner is SocketException) {
-      final msg = inner.message.toLowerCase();
-      if (msg.contains('refused')) {
-        return 'Connection refused. Make sure the sender tapped "Start Sharing".';
-      }
-      if (msg.contains('unreachable') || msg.contains('no route')) {
-        return 'Host unreachable. Connect both devices to the same Wi-Fi or hotspot.';
-      }
-      return 'Network error: ${inner.message}';
-    }
-    if (error.response != null) {
-      return 'Server returned HTTP ${error.response?.statusCode ?? ''}.';
-    }
-    return 'Could not connect: ${error.message ?? 'unknown network error'}';
-  }
-  return 'Could not connect. Check the IP address and Wi-Fi connection.';
-}
-
 String _formatBytes(dynamic bytes) {
   final b = (bytes is int) ? bytes : int.tryParse('$bytes') ?? 0;
   if (b < 1024) return '$b B';
@@ -439,8 +342,612 @@ String _formatBytes(dynamic bytes) {
   return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }
 
+String _escapeHtml(String value) {
+  return value
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#39;');
+}
+
+String _buildWebPortalHtml(String deviceName) {
+  final safeDevice =
+      _escapeHtml(deviceName.isNotEmpty ? deviceName : 'Hosted Device');
+  return '''<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PHINO — $safeDevice</title>
+  <link rel="icon" type="image/png" href="/favicon.ico" />
+  <style>
+    :root {
+      --bg: #0f0f1a;
+      --card: #1c1c2e;
+      --surface: #121222;
+      --accent: #6c63ff;
+      --accent-soft: rgba(108, 99, 255, 0.14);
+      --green: #00e676;
+      --text: #f5f6fa;
+      --muted: #9aa0b8;
+      --border: rgba(255, 255, 255, 0.08);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 20px 14px 48px;
+    }
+    .container {
+      max-width: 760px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      background: var(--card);
+      border-radius: 16px;
+      border: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .logo-badge {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      background: #f6f8f5;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .logo-badge img {
+      width: 34px;
+      height: 34px;
+      object-fit: contain;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: 1.2px;
+    }
+    .brand small {
+      display: block;
+      color: var(--green);
+      font-size: 12px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .muted {
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .btn {
+      appearance: none;
+      border: 0;
+      border-radius: 10px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+      background: var(--accent);
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .btn-ghost {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .btn-green {
+      background: #00b85c;
+      color: #08180e;
+    }
+    .file-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .file-meta {
+      min-width: 0;
+      flex: 1;
+    }
+    .file-name {
+      font-weight: 600;
+      font-size: 14px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .file-size {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .drop-zone {
+      border: 2px dashed rgba(108, 99, 255, 0.5);
+      background: var(--accent-soft);
+      border-radius: 14px;
+      padding: 24px 16px;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .drop-zone.dragover {
+      border-color: var(--green);
+      background: rgba(0, 230, 118, 0.12);
+    }
+    .drop-zone p {
+      margin: 0 0 10px;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .upload-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 12px;
+      flex-wrap: wrap;
+    }
+    .progress-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.1);
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.12s linear;
+    }
+    .status-ok {
+      color: var(--green);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .status-err {
+      color: #ff6b6b;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .empty {
+      padding: 18px;
+      text-align: center;
+      background: var(--surface);
+      border-radius: 12px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="brand">
+        <div class="logo-badge"><img src="/favicon.ico" alt="PHINO" /></div>
+        <div>
+          <h1>PHINO</h1>
+          <small>Connected to $safeDevice</small>
+        </div>
+      </div>
+      <button class="btn btn-ghost" type="button" onclick="refreshAll()">Refresh</button>
+    </header>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Shared Files</h2>
+          <div class="muted" id="sharedSummary">Loading shared files...</div>
+        </div>
+        <button class="btn" id="downloadAllBtn" type="button" onclick="downloadAll()" style="display:none;">Download All</button>
+      </div>
+      <div id="sharedList" class="file-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Upload Files to $safeDevice</h2>
+          <div class="muted">Files sent here are saved directly onto the hosted device.</div>
+        </div>
+      </div>
+
+      <div id="dropZone" class="drop-zone" onclick="document.getElementById('fileInput').click()">
+        <p>Tap to choose files or drag &amp; drop here</p>
+        <span class="muted">Supports multiple files of any type</span>
+        <input id="fileInput" type="file" multiple style="display:none" />
+      </div>
+
+      <div id="queueWrap" style="display:none; margin-top: 12px;">
+        <div id="uploadQueue" class="file-list"></div>
+        <div class="upload-actions">
+          <span class="muted" id="uploadHint">Ready to upload</span>
+          <div style="display:flex; gap:8px;">
+            <button class="btn btn-ghost" type="button" id="clearQueueBtn" onclick="clearQueue()">Clear</button>
+            <button class="btn btn-green" type="button" id="uploadBtn" onclick="startUpload()">Upload to Device</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Uploaded to $safeDevice</h2>
+          <div class="muted" id="receivedSummary">No files uploaded yet in this session.</div>
+        </div>
+      </div>
+      <div id="receivedList" class="file-list"></div>
+    </section>
+  </div>
+
+  <script>
+    let sharedFiles = [];
+    let selectedQueue = [];
+    let isUploading = false;
+
+    function formatSize(bytes) {
+      const b = Number(bytes) || 0;
+      if (b < 1024) return b + ' B';
+      if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+      if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + ' MB';
+      return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    }
+
+    async function loadSharedFiles() {
+      try {
+        const res = await fetch('/api/files', { cache: 'no-store' });
+        sharedFiles = await res.json();
+        renderSharedFiles();
+      } catch (err) {
+        document.getElementById('sharedSummary').textContent = 'Could not reach host.';
+      }
+    }
+
+    function renderSharedFiles() {
+      const listEl = document.getElementById('sharedList');
+      const summaryEl = document.getElementById('sharedSummary');
+      const dlAllBtn = document.getElementById('downloadAllBtn');
+      listEl.innerHTML = '';
+
+      if (!sharedFiles.length) {
+        summaryEl.textContent = '0 files shared right now';
+        dlAllBtn.style.display = 'none';
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = 'No shared files yet. You can still upload files to the hosted device below.';
+        listEl.appendChild(empty);
+        return;
+      }
+
+      summaryEl.textContent = sharedFiles.length + ' file(s) ready to download';
+      dlAllBtn.style.display = sharedFiles.length > 1 ? 'inline-flex' : 'none';
+
+      for (const item of sharedFiles) {
+        const row = document.createElement('div');
+        row.className = 'file-row';
+
+        const meta = document.createElement('div');
+        meta.className = 'file-meta';
+
+        const name = document.createElement('div');
+        name.className = 'file-name';
+        name.textContent = item.name;
+
+        const size = document.createElement('div');
+        size.className = 'file-size';
+        size.textContent = formatSize(item.size);
+
+        meta.appendChild(name);
+        meta.appendChild(size);
+
+        const link = document.createElement('a');
+        link.className = 'btn';
+        link.href = '/file/' + encodeURIComponent(item.id);
+        link.setAttribute('download', item.name);
+        link.textContent = 'Download';
+
+        row.appendChild(meta);
+        row.appendChild(link);
+        listEl.appendChild(row);
+      }
+    }
+
+    function downloadAll() {
+      sharedFiles.forEach((item, idx) => {
+        setTimeout(() => {
+          const a = document.createElement('a');
+          a.href = '/file/' + encodeURIComponent(item.id);
+          a.setAttribute('download', item.name);
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }, idx * 400);
+      });
+    }
+
+    async function loadReceivedFiles() {
+      try {
+        const res = await fetch('/api/received', { cache: 'no-store' });
+        const list = await res.json();
+        const wrap = document.getElementById('receivedList');
+        const summary = document.getElementById('receivedSummary');
+        wrap.innerHTML = '';
+
+        if (!list.length) {
+          summary.textContent = 'No files uploaded yet in this session.';
+          return;
+        }
+        summary.textContent = list.length + ' file(s) saved on hosted device';
+
+        for (const item of list) {
+          const row = document.createElement('div');
+          row.className = 'file-row';
+          const meta = document.createElement('div');
+          meta.className = 'file-meta';
+
+          const name = document.createElement('div');
+          name.className = 'file-name';
+          name.textContent = item.name;
+
+          const sub = document.createElement('div');
+          sub.className = 'file-size';
+          sub.textContent = formatSize(item.size) + ' • ' + item.savedTo;
+
+          meta.appendChild(name);
+          meta.appendChild(sub);
+          row.appendChild(meta);
+
+          const badge = document.createElement('span');
+          badge.className = 'status-ok';
+          badge.textContent = 'Saved ✓';
+          row.appendChild(badge);
+          wrap.appendChild(row);
+        }
+      } catch (_) {}
+    }
+
+    function addFilesToQueue(fileList) {
+      if (isUploading) return;
+      for (const file of fileList) {
+        selectedQueue.push({ file, progress: 0, state: 'pending', message: '' });
+      }
+      renderQueue();
+    }
+
+    function clearQueue() {
+      if (isUploading) return;
+      selectedQueue = [];
+      document.getElementById('fileInput').value = '';
+      renderQueue();
+    }
+
+    function renderQueue() {
+      const wrap = document.getElementById('queueWrap');
+      const queueEl = document.getElementById('uploadQueue');
+      const hint = document.getElementById('uploadHint');
+      queueEl.innerHTML = '';
+
+      if (!selectedQueue.length) {
+        wrap.style.display = 'none';
+        return;
+      }
+      wrap.style.display = 'block';
+      hint.textContent = selectedQueue.length + ' file(s) selected';
+
+      selectedQueue.forEach((entry, idx) => {
+        const row = document.createElement('div');
+        row.className = 'file-row';
+        row.style.flexDirection = 'column';
+        row.style.alignItems = 'stretch';
+
+        const top = document.createElement('div');
+        top.style.display = 'flex';
+        top.style.justifyContent = 'space-between';
+        top.style.gap = '10px';
+
+        const meta = document.createElement('div');
+        meta.className = 'file-meta';
+
+        const name = document.createElement('div');
+        name.className = 'file-name';
+        name.textContent = entry.file.name;
+
+        const size = document.createElement('div');
+        size.className = 'file-size';
+        size.textContent = formatSize(entry.file.size);
+
+        meta.appendChild(name);
+        meta.appendChild(size);
+
+        const status = document.createElement('span');
+        status.id = 'q-status-' + idx;
+        if (entry.state === 'done') {
+          status.className = 'status-ok';
+          status.textContent = 'Uploaded ✓';
+        } else if (entry.state === 'error') {
+          status.className = 'status-err';
+          status.textContent = entry.message || 'Failed';
+        } else if (entry.state === 'uploading') {
+          status.className = 'muted';
+          status.textContent = entry.progress + '%';
+        } else {
+          status.className = 'muted';
+          status.textContent = 'Ready';
+        }
+
+        top.appendChild(meta);
+        top.appendChild(status);
+        row.appendChild(top);
+
+        const track = document.createElement('div');
+        track.className = 'progress-track';
+        const fill = document.createElement('div');
+        fill.className = 'progress-fill';
+        fill.id = 'q-fill-' + idx;
+        fill.style.width = entry.progress + '%';
+        if (entry.state === 'done') fill.style.background = '#00e676';
+        if (entry.state === 'error') fill.style.background = '#ff6b6b';
+        track.appendChild(fill);
+        row.appendChild(track);
+
+        queueEl.appendChild(row);
+      });
+    }
+
+    function uploadSingleFile(entry, idx) {
+      return new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/upload?name=' + encodeURIComponent(entry.file.name), true);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+            entry.progress = pct;
+            const fill = document.getElementById('q-fill-' + idx);
+            const status = document.getElementById('q-status-' + idx);
+            if (fill) fill.style.width = pct + '%';
+            if (status) status.textContent = pct + '%';
+          }
+        };
+
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            entry.state = 'done';
+            entry.progress = 100;
+          } else {
+            entry.state = 'error';
+            entry.message = 'HTTP ' + xhr.status;
+          }
+          renderQueue();
+          resolve();
+        };
+
+        xhr.onerror = () => {
+          entry.state = 'error';
+          entry.message = 'Connection error';
+          renderQueue();
+          resolve();
+        };
+
+        entry.state = 'uploading';
+        xhr.send(entry.file);
+      });
+    }
+
+    async function startUpload() {
+      if (isUploading || !selectedQueue.length) return;
+      isUploading = true;
+      document.getElementById('uploadBtn').disabled = true;
+      document.getElementById('clearQueueBtn').disabled = true;
+      document.getElementById('uploadHint').textContent = 'Uploading...';
+
+      for (let i = 0; i < selectedQueue.length; i++) {
+        if (selectedQueue[i].state === 'done') continue;
+        await uploadSingleFile(selectedQueue[i], i);
+      }
+
+      isUploading = false;
+      document.getElementById('uploadBtn').disabled = false;
+      document.getElementById('clearQueueBtn').disabled = false;
+      document.getElementById('uploadHint').textContent = 'Finished uploading';
+      await loadReceivedFiles();
+    }
+
+    function refreshAll() {
+      loadSharedFiles();
+      loadReceivedFiles();
+    }
+
+    const inputEl = document.getElementById('fileInput');
+    inputEl.addEventListener('change', (e) => {
+      if (e.target.files && e.target.files.length) {
+        addFilesToQueue(e.target.files);
+      }
+    });
+
+    const dropZone = document.getElementById('dropZone');
+    ['dragenter', 'dragover'].forEach((evt) => {
+      dropZone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        dropZone.classList.add('dragover');
+      });
+    });
+    ['dragleave', 'drop'].forEach((evt) => {
+      dropZone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        dropZone.classList.remove('dragover');
+      });
+    });
+    dropZone.addEventListener('drop', (e) => {
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        addFilesToQueue(e.dataTransfer.files);
+      }
+    });
+
+    refreshAll();
+    setInterval(refreshAll, 5000);
+  </script>
+</body>
+</html>
+''';
+}
+
 // ─────────────────────────────────────────────
-// Splash Screen with Animation
+// Splash Screen (Zoom & Fade Out Logo)
 // ─────────────────────────────────────────────
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
@@ -450,79 +957,69 @@ class SplashScreen extends StatefulWidget {
 }
 
 class _SplashScreenState extends State<SplashScreen>
-    with TickerProviderStateMixin {
-  late AnimationController _scaleController;
-  late AnimationController _fadeController;
-  late AnimationController _slideController;
-  late AnimationController _pulseController;
-
-  late Animation<double> _scaleAnim;
-  late Animation<double> _fadeAnim;
-  late Animation<Offset> _slideAnim;
-  late Animation<double> _pulseAnim;
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> _scaleAnim;
+  late final Animation<double> _opacityAnim;
 
   @override
   void initState() {
     super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1700),
+    );
 
-    _scaleController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 800));
-    _scaleAnim =
-        CurvedAnimation(parent: _scaleController, curve: Curves.elasticOut);
+    _scaleAnim = TweenSequence<double>([
+      TweenSequenceItem(
+        tween: Tween<double>(begin: 0.85, end: 1.0)
+            .chain(CurveTween(curve: Curves.easeOut)),
+        weight: 35,
+      ),
+      TweenSequenceItem(
+        tween: Tween<double>(begin: 1.0, end: 2.3)
+            .chain(CurveTween(curve: Curves.easeInCubic)),
+        weight: 65,
+      ),
+    ]).animate(_controller);
 
-    _fadeController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 600));
-    _fadeAnim = CurvedAnimation(parent: _fadeController, curve: Curves.easeIn);
+    _opacityAnim = TweenSequence<double>([
+      TweenSequenceItem(
+        tween: Tween<double>(begin: 0.0, end: 1.0)
+            .chain(CurveTween(curve: Curves.easeOut)),
+        weight: 20,
+      ),
+      TweenSequenceItem(
+        tween: ConstantTween<double>(1.0),
+        weight: 25,
+      ),
+      TweenSequenceItem(
+        tween: Tween<double>(begin: 1.0, end: 0.0)
+            .chain(CurveTween(curve: Curves.easeInQuad)),
+        weight: 55,
+      ),
+    ]).animate(_controller);
 
-    _slideController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 700));
-    _slideAnim = Tween<Offset>(begin: const Offset(0, 0.5), end: Offset.zero)
-        .animate(CurvedAnimation(
-            parent: _slideController, curve: Curves.easeOutCubic));
-
-    _pulseController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 1200))
-      ..repeat(reverse: true);
-    _pulseAnim = Tween<double>(begin: 0.6, end: 1.0).animate(
-        CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut));
-
-    _fadeController.forward();
-    Future.delayed(const Duration(milliseconds: 200), () {
-      if (mounted) _scaleController.forward();
-    });
-    Future.delayed(const Duration(milliseconds: 500), () {
-      if (mounted) _slideController.forward();
-    });
-
-    Future.delayed(const Duration(milliseconds: 2400), () {
-      if (mounted) {
+    _controller.addStatusListener((status) {
+      if (status == AnimationStatus.completed && mounted) {
         Navigator.of(context).pushReplacement(
           PageRouteBuilder(
-            transitionDuration: const Duration(milliseconds: 500),
+            transitionDuration: const Duration(milliseconds: 350),
             pageBuilder: (_, __, ___) => const HomePage(),
             transitionsBuilder: (_, animation, __, child) {
-              return FadeTransition(
-                opacity: animation,
-                child: SlideTransition(
-                  position: Tween<Offset>(
-                          begin: const Offset(0, 0.05), end: Offset.zero)
-                      .animate(animation),
-                  child: child,
-                ),
-              );
+              return FadeTransition(opacity: animation, child: child);
             },
           ),
         );
       }
     });
+
+    _controller.forward();
   }
 
   @override
   void dispose() {
-    _scaleController.dispose();
-    _fadeController.dispose();
-    _slideController.dispose();
-    _pulseController.dispose();
+    _controller.dispose();
     super.dispose();
   }
 
@@ -530,118 +1027,58 @@ class _SplashScreenState extends State<SplashScreen>
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: const Color(0xFF0F0F1A),
-      body: FadeTransition(
-        opacity: _fadeAnim,
-        child: Center(
+      body: Center(
+        child: AnimatedBuilder(
+          animation: _controller,
+          builder: (_, child) {
+            return Opacity(
+              opacity: _opacityAnim.value.clamp(0.0, 1.0),
+              child: Transform.scale(
+                scale: _scaleAnim.value,
+                child: child,
+              ),
+            );
+          },
           child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
             children: [
-              AnimatedBuilder(
-                animation: _pulseAnim,
-                builder: (_, child) {
-                  return Container(
-                    width: 160,
-                    height: 160,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color(0xFF6C63FF)
-                              .withValues(alpha: 0.3 * _pulseAnim.value),
-                          blurRadius: 60 * _pulseAnim.value,
-                          spreadRadius: 20 * _pulseAnim.value,
-                        ),
-                      ],
+              Container(
+                width: 148,
+                height: 148,
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF6F8F5),
+                  borderRadius: BorderRadius.circular(38),
+                  boxShadow: [
+                    BoxShadow(
+                      color: const Color(0xFF6C63FF).withValues(alpha: 0.28),
+                      blurRadius: 48,
+                      spreadRadius: 8,
                     ),
-                    child: child,
-                  );
-                },
-                child: ScaleTransition(
-                  scale: _scaleAnim,
-                  child: Container(
-                    width: 140,
-                    height: 140,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1C1C2E),
-                      borderRadius: BorderRadius.circular(36),
-                      border: Border.all(
-                          color: const Color(0xFF6C63FF).withValues(alpha: 0.4),
-                          width: 2),
-                    ),
-                    child: const Center(
-                      child: Icon(Icons.swap_horiz_rounded,
-                          color: Color(0xFF6C63FF), size: 72),
-                    ),
-                  ),
+                  ],
+                ),
+                child: Image.asset(
+                  'assets/logo.png',
+                  fit: BoxFit.contain,
                 ),
               ),
-              const SizedBox(height: 36),
-              SlideTransition(
-                position: _slideAnim,
-                child: FadeTransition(
-                  opacity: _slideController,
-                  child: const Column(
-                    children: [
-                      Text(
-                        'PHINO',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 42,
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: 6,
-                        ),
-                      ),
-                      SizedBox(height: 8),
-                      Text(
-                        'Share files. Instantly.',
-                        style: TextStyle(
-                          color: Color(0xFF6C63FF),
-                          fontSize: 15,
-                          fontWeight: FontWeight.w400,
-                          letterSpacing: 1.5,
-                        ),
-                      ),
-                      SizedBox(height: 6),
-                      Text(
-                        'Developed by Galib',
-                        style: TextStyle(
-                          color: Colors.white24,
-                          fontSize: 12,
-                          letterSpacing: 1,
-                        ),
-                      ),
-                    ],
-                  ),
+              const SizedBox(height: 28),
+              const Text(
+                'PHINO',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 36,
+                  fontWeight: FontWeight.bold,
+                  letterSpacing: 6,
                 ),
               ),
-              const SizedBox(height: 80),
-              SlideTransition(
-                position: _slideAnim,
-                child: FadeTransition(
-                  opacity: _slideController,
-                  child: AnimatedBuilder(
-                    animation: _pulseController,
-                    builder: (_, __) {
-                      return Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: List.generate(3, (i) {
-                          final delay = i * 0.3;
-                          final val =
-                              (_pulseController.value - delay).clamp(0.0, 1.0);
-                          return Container(
-                            margin: const EdgeInsets.symmetric(horizontal: 5),
-                            width: 8,
-                            height: 8,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: const Color(0xFF6C63FF)
-                                  .withValues(alpha: 0.3 + 0.7 * val),
-                            ),
-                          );
-                        }),
-                      );
-                    },
-                  ),
+              const SizedBox(height: 6),
+              const Text(
+                'Local Wi-Fi File Host',
+                style: TextStyle(
+                  color: Color(0xFF6C63FF),
+                  fontSize: 14,
+                  letterSpacing: 1.2,
                 ),
               ),
             ],
@@ -652,6 +1089,9 @@ class _SplashScreenState extends State<SplashScreen>
   }
 }
 
+// ─────────────────────────────────────────────
+// Unified Host Page
+// ─────────────────────────────────────────────
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -660,13 +1100,31 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  int _selectedTab = 0;
+  final List<_SharedFileEntry> _sharedFiles = [];
+  final List<_ReceivedFileEntry> _receivedFiles = [];
+
+  HttpServer? _server;
+  Uint8List? _logoBytes;
+  bool _isHosting = false;
+  bool _isStarting = false;
+  bool _hasError = false;
   String _deviceModel = '';
+  List<_LocalIpEntry> _localIps = [];
+  String _primaryIp = '';
+  String _statusMessage = 'Tap Host to start sharing and receiving via browser';
+  int _nextFileSeq = 0;
 
   @override
   void initState() {
     super.initState();
     _loadDeviceModel();
+    _loadLogoAsset();
+  }
+
+  @override
+  void dispose() {
+    _stopHost(updateUi: false);
+    super.dispose();
   }
 
   Future<void> _loadDeviceModel() async {
@@ -686,144 +1144,11 @@ class _HomePageState extends State<HomePage> {
     if (mounted) setState(() => _deviceModel = model);
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF0F0F1A),
-        title: Row(
-          children: [
-            const Icon(Icons.swap_horiz_rounded,
-                color: Color(0xFF6C63FF), size: 28),
-            const SizedBox(width: 8),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('PHINO',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 18,
-                        letterSpacing: 1.2)),
-                if (_deviceModel.isNotEmpty)
-                  Text(_deviceModel,
-                      style: const TextStyle(
-                          color: Color(0xFF6C63FF),
-                          fontSize: 11,
-                          fontWeight: FontWeight.w500)),
-                const Text('Developed by Galib',
-                    style: TextStyle(color: Colors.white38, fontSize: 10)),
-              ],
-            ),
-          ],
-        ),
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(50),
-          child: Container(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-            decoration: BoxDecoration(
-              color: const Color(0xFF1C1C2E),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Row(
-              children: [
-                _TabButton(
-                  label: 'Send',
-                  icon: Icons.upload_rounded,
-                  selected: _selectedTab == 0,
-                  onTap: () => setState(() => _selectedTab = 0),
-                ),
-                _TabButton(
-                  label: 'Receive',
-                  icon: Icons.download_rounded,
-                  selected: _selectedTab == 1,
-                  onTap: () => setState(() => _selectedTab = 1),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-      body: IndexedStack(
-        index: _selectedTab,
-        children: [
-          SendTab(deviceModel: _deviceModel),
-          const ReceiveTab(),
-        ],
-      ),
-    );
-  }
-}
-
-class _TabButton extends StatelessWidget {
-  final String label;
-  final IconData icon;
-  final bool selected;
-  final VoidCallback onTap;
-
-  const _TabButton({
-    required this.label,
-    required this.icon,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Expanded(
-      child: GestureDetector(
-        onTap: onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          decoration: BoxDecoration(
-            color: selected ? const Color(0xFF6C63FF) : Colors.transparent,
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon, color: Colors.white, size: 18),
-              const SizedBox(width: 6),
-              Text(label,
-                  style: const TextStyle(
-                      color: Colors.white, fontWeight: FontWeight.w600)),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// ─────────────────────────────────────────────
-// SEND TAB
-// ─────────────────────────────────────────────
-class SendTab extends StatefulWidget {
-  final String deviceModel;
-
-  const SendTab({super.key, this.deviceModel = ''});
-
-  @override
-  State<SendTab> createState() => _SendTabState();
-}
-
-class _SendTabState extends State<SendTab> {
-  List<_SharedFileEntry> _selectedFiles = [];
-  HttpServer? _server;
-  RawDatagramSocket? _beaconSocket;
-  Timer? _beaconTimer;
-  bool _isServing = false;
-  bool _isStarting = false;
-  bool _hasError = false;
-  List<_LocalIpEntry> _localIps = [];
-  String _myIp = '';
-  String _statusMessage = 'Select files to share';
-
-  @override
-  void dispose() {
-    _stopServer(updateUi: false);
-    super.dispose();
+  Future<void> _loadLogoAsset() async {
+    try {
+      final data = await rootBundle.load('assets/logo.png');
+      _logoBytes = data.buffer.asUint8List();
+    } catch (_) {}
   }
 
   Future<void> _requestDiscoveryPermissions() async {
@@ -841,15 +1166,17 @@ class _SendTabState extends State<SendTab> {
       final result = await FilePicker.platform.pickFiles(allowMultiple: true);
       if (result == null || result.files.isEmpty) return;
 
-      final entries = <_SharedFileEntry>[];
+      final added = <_SharedFileEntry>[];
       int skipped = 0;
 
       for (final f in result.files) {
+        final id = 'f_${++_nextFileSeq}';
         if (f.path != null && f.path!.isNotEmpty) {
           final diskFile = File(f.path!);
           if (await diskFile.exists()) {
             final len = await diskFile.length();
-            entries.add(_SharedFileEntry(
+            added.add(_SharedFileEntry(
+              id: id,
               name: f.name,
               size: len,
               path: f.path,
@@ -858,7 +1185,8 @@ class _SendTabState extends State<SendTab> {
           }
         }
         if (f.bytes != null) {
-          entries.add(_SharedFileEntry(
+          added.add(_SharedFileEntry(
+            id: id,
             name: f.name,
             size: f.bytes!.length,
             bytes: f.bytes,
@@ -868,26 +1196,24 @@ class _SendTabState extends State<SendTab> {
         skipped++;
       }
 
-      if (entries.isEmpty) {
-        if (mounted) {
-          setState(() {
-            _hasError = true;
-            _statusMessage =
-                'Could not read the selected file(s). Please try picking them again.';
-          });
-        }
+      if (!mounted) return;
+      if (added.isEmpty) {
+        setState(() {
+          _hasError = true;
+          _statusMessage =
+              'Could not read the selected file(s). Please try picking again.';
+        });
         return;
       }
 
-      await _stopServer();
-      if (!mounted) return;
       setState(() {
-        _selectedFiles = entries;
-        _isServing = false;
+        _sharedFiles.addAll(added);
         _hasError = false;
-        _statusMessage = skipped > 0
-            ? '${entries.length} file(s) ready ($skipped unreadable skipped). Tap "Start Sharing".'
-            : '${entries.length} file(s) selected. Tap "Start Sharing".';
+        if (!_isHosting) {
+          _statusMessage = skipped > 0
+              ? '${_sharedFiles.length} file(s) ready ($skipped skipped). Tap Host to begin.'
+              : '${_sharedFiles.length} file(s) ready. Tap Host to begin.';
+        }
       });
     } catch (e) {
       if (mounted) {
@@ -899,6 +1225,18 @@ class _SendTabState extends State<SendTab> {
     }
   }
 
+  void _removeSharedFile(String id) {
+    setState(() {
+      _sharedFiles.removeWhere((item) => item.id == id);
+    });
+  }
+
+  void _clearSharedFiles() {
+    setState(() {
+      _sharedFiles.clear();
+    });
+  }
+
   Future<void> _refreshIps({bool allowPermissionPrompt = false}) async {
     var ips = await _discoverLocalIps();
     if (ips.isEmpty && allowPermissionPrompt) {
@@ -908,112 +1246,221 @@ class _SendTabState extends State<SendTab> {
     if (!mounted) return;
     setState(() {
       _localIps = ips;
-      _myIp = ips.isNotEmpty ? ips.first.ip : '';
+      _primaryIp = ips.isNotEmpty ? ips.first.ip : '';
     });
   }
 
-  void _sendDiscoveryBeacon() {
-    final socket = _beaconSocket;
-    if (socket == null || !_isServing) return;
+  String _urlForIp(String ip) => 'http://$ip:$kServerPort';
 
-    final payload = jsonEncode(<String, dynamic>{
-      'app': 'PHINO',
-      'session': _kAppSessionId,
-      'port': kServerPort,
-      'device': widget.deviceModel.isNotEmpty ? widget.deviceModel : 'PHINO Sender',
-      'files': _selectedFiles.length,
-      'ips': _localIps.map((e) => e.ip).toList(),
-    });
-    final bytes = utf8.encode(payload);
+  _SharedFileEntry? _findSharedFile(String key) {
+    for (final entry in _sharedFiles) {
+      if (entry.id == key) return entry;
+    }
+    final idx = int.tryParse(key);
+    if (idx != null && idx >= 0 && idx < _sharedFiles.length) {
+      return _sharedFiles[idx];
+    }
+    return null;
+  }
 
-    final targets = <String>{'255.255.255.255'};
-    for (final entry in _localIps) {
-      final parts = entry.ip.split('.');
-      if (parts.length == 4) {
-        targets.add('${parts[0]}.${parts[1]}.${parts[2]}.255');
+  Future<shelf.Response> _handleFileUpload(shelf.Request req) async {
+    final rawName = req.url.queryParameters['name'] ??
+        req.headers['x-file-name'] ??
+        'upload';
+    final safeName = _sanitizeFileName(rawName, 'upload');
+    final dir = await _resolveDownloadDir();
+    final savePath = await _uniqueFilePath(dir.path, safeName);
+    final outFile = File(savePath);
+    final sink = outFile.openWrite();
+    int written = 0;
+
+    try {
+      await sink.addStream(req.read());
+      await sink.flush();
+      await sink.close();
+      written = await outFile.length();
+    } catch (e) {
+      try {
+        await sink.close();
+      } catch (_) {}
+      try {
+        if (await outFile.exists()) {
+          await outFile.delete();
+        }
+      } catch (_) {}
+      return shelf.Response.internalServerError(
+        body: jsonEncode(<String, dynamic>{
+          'ok': false,
+          'error': 'Upload interrupted: $e',
+        }),
+        headers: const {'Content-Type': 'application/json; charset=utf-8'},
+      );
+    }
+
+    String? contentUri;
+    String displayPath = savePath;
+    if (Platform.isAndroid) {
+      final saved = await _AndroidNetworkBridge.saveToDownloads(
+        sourcePath: savePath,
+        fileName: p.basename(savePath),
+      );
+      if (saved != null) {
+        contentUri = saved['uri'];
+        displayPath = saved['displayPath'] ?? 'Downloads/Phino/$safeName';
+        try {
+          await outFile.delete();
+        } catch (_) {}
       }
     }
 
-    for (final target in targets) {
-      final addr = InternetAddress.tryParse(target);
-      if (addr == null) continue;
-      try {
-        socket.send(bytes, addr, kDiscoveryPort);
-      } catch (_) {}
+    final receivedEntry = _ReceivedFileEntry(
+      name: p.basename(savePath),
+      size: written,
+      displayPath: displayPath,
+      filePath: contentUri == null ? savePath : null,
+      contentUri: contentUri,
+    );
+
+    if (mounted) {
+      setState(() {
+        _receivedFiles.insert(0, receivedEntry);
+      });
     }
+
+    return shelf.Response.ok(
+      jsonEncode(<String, dynamic>{
+        'ok': true,
+        'name': receivedEntry.name,
+        'size': receivedEntry.size,
+        'savedTo': receivedEntry.displayPath,
+      }),
+      headers: const {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      },
+    );
   }
 
-  Future<void> _startBroadcastBeacon() async {
-    try {
-      final socket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        0,
-        reuseAddress: true,
-      );
-      socket.broadcastEnabled = true;
-      _beaconSocket = socket;
-      _sendDiscoveryBeacon();
-      _beaconTimer?.cancel();
-      _beaconTimer = Timer.periodic(
-        const Duration(seconds: 2),
-        (_) => _sendDiscoveryBeacon(),
-      );
-    } catch (_) {}
-  }
-
-  Future<void> _startServer() async {
-    if (_selectedFiles.isEmpty || _isStarting) return;
+  Future<void> _startHost() async {
+    if (_isStarting) return;
     setState(() {
       _isStarting = true;
       _hasError = false;
-      _statusMessage = 'Starting local server...';
+      _statusMessage = 'Starting local host...';
     });
 
-    await _stopServer(updateUi: false);
+    await _stopHost(updateUi: false);
+    await _AndroidNetworkBridge.unbindNetwork();
+    await _AndroidNetworkBridge.acquireWifiLock();
 
     try {
       final router = shelf_router.Router();
+
+      router.get('/', (shelf.Request req) {
+        return shelf.Response.ok(
+          _buildWebPortalHtml(_deviceModel),
+          headers: const {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        );
+      });
+
+      router.get('/favicon.ico', (shelf.Request req) {
+        final bytes = _logoBytes;
+        if (bytes == null) {
+          return shelf.Response(204);
+        }
+        return shelf.Response.ok(
+          bytes,
+          headers: const {'Content-Type': 'image/png'},
+        );
+      });
 
       router.get('/ping', (shelf.Request req) {
         return shelf.Response.ok(
           jsonEncode(<String, dynamic>{
             'app': 'PHINO',
-            'device': widget.deviceModel,
-            'files': _selectedFiles.length,
+            'device': _deviceModel,
+            'port': kServerPort,
+            'sharedCount': _sharedFiles.length,
+            'receivedCount': _receivedFiles.length,
           }),
-          headers: const {'Content-Type': 'application/json; charset=utf-8'},
+          headers: const {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        );
+      });
+
+      router.get('/api/files', (shelf.Request req) {
+        final list = _sharedFiles
+            .map((f) => <String, dynamic>{
+                  'id': f.id,
+                  'name': f.name,
+                  'size': f.size,
+                })
+            .toList();
+        return shelf.Response.ok(
+          jsonEncode(list),
+          headers: const {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
         );
       });
 
       router.get('/list', (shelf.Request req) {
-        final list = _selectedFiles
-            .map((f) => <String, dynamic>{'name': f.name, 'size': f.size})
+        final list = _sharedFiles
+            .map((f) => <String, dynamic>{
+                  'id': f.id,
+                  'name': f.name,
+                  'size': f.size,
+                })
             .toList();
         return shelf.Response.ok(
           jsonEncode(list),
-          headers: const {'Content-Type': 'application/json; charset=utf-8'},
+          headers: const {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
         );
       });
 
-      router.get('/file/<index>', (shelf.Request req, String index) async {
-        final i = int.tryParse(index);
-        if (i == null || i < 0 || i >= _selectedFiles.length) {
+      router.get('/api/received', (shelf.Request req) {
+        final list = _receivedFiles
+            .map((f) => <String, dynamic>{
+                  'name': f.name,
+                  'size': f.size,
+                  'savedTo': f.displayPath,
+                })
+            .toList();
+        return shelf.Response.ok(
+          jsonEncode(list),
+          headers: const {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        );
+      });
+
+      router.get('/file/<key>', (shelf.Request req, String key) async {
+        final entry = _findSharedFile(key);
+        if (entry == null) {
           return shelf.Response.notFound('File not found');
         }
-        final file = _selectedFiles[i];
 
-        if (file.path != null) {
-          final diskFile = File(file.path!);
+        if (entry.path != null) {
+          final diskFile = File(entry.path!);
           if (!await diskFile.exists()) {
             return shelf.Response.notFound('File no longer exists');
           }
           final actualLen = await diskFile.length();
-          final stream = diskFile.openRead();
           return shelf.Response.ok(
-            stream,
+            diskFile.openRead(),
             headers: <String, String>{
               'Content-Type': 'application/octet-stream',
-              'Content-Disposition': _contentDispositionHeader(file.name),
+              'Content-Disposition': _contentDispositionHeader(entry.name),
               'Content-Length': '$actualLen',
             },
             context: const <String, Object>{
@@ -1022,19 +1469,22 @@ class _SendTabState extends State<SendTab> {
           );
         }
 
-        if (file.bytes != null) {
+        if (entry.bytes != null) {
           return shelf.Response.ok(
-            file.bytes!,
+            entry.bytes!,
             headers: <String, String>{
               'Content-Type': 'application/octet-stream',
-              'Content-Disposition': _contentDispositionHeader(file.name),
-              'Content-Length': '${file.bytes!.length}',
+              'Content-Disposition': _contentDispositionHeader(entry.name),
+              'Content-Length': '${entry.bytes!.length}',
             },
           );
         }
 
         return shelf.Response.notFound('File unavailable');
       });
+
+      router.post('/api/upload', _handleFileUpload);
+      router.post('/upload', _handleFileUpload);
 
       final handler = const shelf.Pipeline()
           .addMiddleware(shelf.logRequests())
@@ -1046,46 +1496,38 @@ class _SendTabState extends State<SendTab> {
         kServerPort,
         shared: true,
       );
-      server.idleTimeout = const Duration(minutes: 5);
+      server.idleTimeout = const Duration(minutes: 10);
       _server = server;
 
       await _refreshIps(allowPermissionPrompt: true);
       if (!mounted) {
-        await _stopServer(updateUi: false);
+        await _stopHost(updateUi: false);
         return;
       }
 
       setState(() {
-        _isServing = true;
+        _isHosting = true;
         _isStarting = false;
-        _hasError = _myIp.isEmpty;
-        _statusMessage = _myIp.isNotEmpty
-            ? 'Sharing ${_selectedFiles.length} file(s) on port $kServerPort'
-            : 'Server running, but no Wi-Fi/Hotspot IP detected. Connect to Wi-Fi or turn on Hotspot and tap Refresh.';
+        _hasError = false;
+        _statusMessage = _primaryIp.isNotEmpty
+            ? 'Hosting active — open the URL below in any browser'
+            : 'Hosting on port $kServerPort — connect Wi-Fi or open your hotspot IP :$kServerPort in browser';
       });
-
-      await _startBroadcastBeacon();
     } catch (e) {
-      await _stopServer(updateUi: false);
+      await _stopHost(updateUi: false);
       if (mounted) {
         setState(() {
-          _isServing = false;
+          _isHosting = false;
           _isStarting = false;
           _hasError = true;
-          _statusMessage = 'Failed to start server on port $kServerPort: $e';
+          _statusMessage = 'Failed to host on port $kServerPort: $e';
         });
       }
     }
   }
 
-  Future<void> _stopServer({bool updateUi = true}) async {
-    _beaconTimer?.cancel();
-    _beaconTimer = null;
-    try {
-      _beaconSocket?.close();
-    } catch (_) {}
-    _beaconSocket = null;
-
+  Future<void> _stopHost({bool updateUi = true}) async {
+    await _AndroidNetworkBridge.releaseWifiLock();
     try {
       await _server?.close(force: true);
     } catch (_) {}
@@ -1093,557 +1535,39 @@ class _SendTabState extends State<SendTab> {
 
     if (updateUi && mounted) {
       setState(() {
-        _isServing = false;
+        _isHosting = false;
         _isStarting = false;
         _hasError = false;
-        _statusMessage = _selectedFiles.isEmpty
-            ? 'Select files to share'
-            : '${_selectedFiles.length} file(s) selected. Tap "Start Sharing".';
+        _statusMessage = _sharedFiles.isEmpty
+            ? 'Tap Host to start sharing and receiving via browser'
+            : '${_sharedFiles.length} file(s) ready. Tap Host to begin.';
       });
     }
   }
 
-  void _copyIp(String ip) {
-    Clipboard.setData(ClipboardData(text: ip));
+  void _copyUrl(String url) {
+    Clipboard.setData(ClipboardData(text: url));
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('Copied $ip'),
+        content: Text('Copied $url'),
         duration: const Duration(seconds: 1),
       ),
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _Card(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    const Text('Selected Files',
-                        style: TextStyle(
-                            color: Colors.white70,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500)),
-                    const Spacer(),
-                    if (_selectedFiles.isNotEmpty)
-                      Text('${_selectedFiles.length} file(s)',
-                          style: const TextStyle(
-                              color: Color(0xFF6C63FF), fontSize: 12)),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                if (_selectedFiles.isEmpty)
-                  const Center(
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(vertical: 16),
-                      child: Column(children: [
-                        Icon(Icons.insert_drive_file_outlined,
-                            color: Colors.white24, size: 48),
-                        SizedBox(height: 8),
-                        Text('No files selected',
-                            style: TextStyle(color: Colors.white38)),
-                      ]),
-                    ),
-                  )
-                else
-                  ..._selectedFiles.map((f) => Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: Row(children: [
-                          const Icon(Icons.insert_drive_file_rounded,
-                              color: Color(0xFF6C63FF), size: 28),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(f.name,
-                                      style: const TextStyle(
-                                          color: Colors.white,
-                                          fontWeight: FontWeight.w600),
-                                      overflow: TextOverflow.ellipsis),
-                                  Text(_formatBytes(f.size),
-                                      style: const TextStyle(
-                                          color: Colors.white54, fontSize: 11)),
-                                ]),
-                          ),
-                        ]),
-                      )),
-                const SizedBox(height: 12),
-                SizedBox(
-                  width: double.infinity,
-                  child: OutlinedButton.icon(
-                    onPressed: (_isServing || _isStarting) ? null : _pickFiles,
-                    icon: const Icon(Icons.folder_open_rounded),
-                    label: const Text('Browse Files (Multiple)'),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: const Color(0xFF6C63FF),
-                      side: const BorderSide(color: Color(0xFF6C63FF)),
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10)),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 16),
-          _Card(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(children: [
-                  Icon(
-                    _isServing
-                        ? Icons.wifi_tethering_rounded
-                        : Icons.wifi_tethering_off_rounded,
-                    color: _hasError
-                        ? Colors.orangeAccent
-                        : (_isServing
-                            ? const Color(0xFF00E676)
-                            : Colors.white38),
-                    size: 20,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(_statusMessage,
-                        style: TextStyle(
-                            color: _hasError
-                                ? Colors.orangeAccent
-                                : (_isServing
-                                    ? const Color(0xFF00E676)
-                                    : Colors.white54),
-                            fontSize: 13)),
-                  ),
-                ]),
-                if (_isServing) ...[
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                        color: const Color(0xFF0F0F1A),
-                        borderRadius: BorderRadius.circular(8)),
-                    child: Row(children: [
-                      const Icon(Icons.link, color: Colors.white38, size: 18),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                            _myIp.isNotEmpty ? _myIp : 'No IP detected',
-                            style: TextStyle(
-                                color: _myIp.isNotEmpty
-                                    ? Colors.white70
-                                    : Colors.orangeAccent,
-                                fontFamily: 'monospace',
-                                fontSize: 16)),
-                      ),
-                      IconButton(
-                        tooltip: 'Refresh IP',
-                        icon: const Icon(Icons.refresh_rounded,
-                            color: Colors.white54, size: 18),
-                        onPressed: () async {
-                          await _refreshIps(allowPermissionPrompt: true);
-                          _sendDiscoveryBeacon();
-                        },
-                      ),
-                      if (_myIp.isNotEmpty)
-                        IconButton(
-                          tooltip: 'Copy IP',
-                          icon: const Icon(Icons.copy,
-                              color: Color(0xFF6C63FF), size: 18),
-                          onPressed: () => _copyIp(_myIp),
-                        ),
-                    ]),
-                  ),
-                  if (_localIps.length > 1) ...[
-                    const SizedBox(height: 10),
-                    const Text('Other detected addresses (tap to copy):',
-                        style: TextStyle(color: Colors.white38, fontSize: 11)),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: _localIps.map((entry) {
-                        return ActionChip(
-                          backgroundColor: const Color(0xFF0F0F1A),
-                          side: BorderSide(
-                            color: entry.ip == _myIp
-                                ? const Color(0xFF6C63FF)
-                                : Colors.white12,
-                          ),
-                          label: Text(
-                            '${entry.ip} (${entry.iface})',
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontFamily: 'monospace',
-                              fontSize: 11,
-                            ),
-                          ),
-                          onPressed: () => _copyIp(entry.ip),
-                        );
-                      }).toList(),
-                    ),
-                  ],
-                  const SizedBox(height: 6),
-                  const Text(
-                      'Share this IP with the receiver (port 8765). Nearby receivers will also detect you automatically.',
-                      style: TextStyle(color: Colors.white38, fontSize: 11)),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(height: 20),
-          SizedBox(
-            height: 54,
-            child: ElevatedButton.icon(
-              onPressed: (_selectedFiles.isEmpty || _isStarting)
-                  ? null
-                  : (_isServing ? () => _stopServer() : _startServer),
-              icon: _isStarting
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                          strokeWidth: 2, color: Colors.white),
-                    )
-                  : Icon(_isServing ? Icons.stop_rounded : Icons.share_rounded),
-              label: Text(
-                  _isStarting
-                      ? 'Starting...'
-                      : (_isServing ? 'Stop Sharing' : 'Start Sharing'),
-                  style: const TextStyle(
-                      fontSize: 16, fontWeight: FontWeight.bold)),
-              style: ElevatedButton.styleFrom(
-                backgroundColor:
-                    _isServing ? Colors.redAccent : const Color(0xFF6C63FF),
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14)),
-                elevation: 0,
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-          const _InfoBox(
-            icon: Icons.info_outline_rounded,
-            text:
-                'Both devices must be on the same Wi-Fi or personal hotspot. No internet connection is required.',
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ─────────────────────────────────────────────
-// RECEIVE TAB
-// ─────────────────────────────────────────────
-class ReceiveTab extends StatefulWidget {
-  const ReceiveTab({super.key});
-
-  @override
-  State<ReceiveTab> createState() => _ReceiveTabState();
-}
-
-class _ReceiveTabState extends State<ReceiveTab> {
-  final TextEditingController _ipController = TextEditingController();
-  final Dio _dio = _createLocalDio();
-  final Map<String, _DiscoveredPeer> _nearbyPeers = {};
-
-  RawDatagramSocket? _discoverySocket;
-  Timer? _peerCleanupTimer;
-  _ParsedEndpoint? _connectedEndpoint;
-
-  List<Map<String, dynamic>> _fileList = [];
-  bool _isConnecting = false;
-  bool _isConnected = false;
-  bool _hasError = false;
-  bool _isDownloadingAll = false;
-  String _statusMessage = '';
-  final Map<int, double> _progress = {};
-  final Map<int, String> _savedPaths = {};
-  final Map<int, String> _savedUris = {};
-  final Map<int, String> _savedLabels = {};
-
-  @override
-  void initState() {
-    super.initState();
-    _startDiscoveryListener();
-  }
-
-  @override
-  void dispose() {
-    _peerCleanupTimer?.cancel();
-    try {
-      _discoverySocket?.close();
-    } catch (_) {}
-    _discoverySocket = null;
-    _AndroidNetworkBridge.releaseMulticastLock();
-    _AndroidNetworkBridge.unbindNetwork();
-    _ipController.dispose();
-    _dio.close(force: true);
-    super.dispose();
-  }
-
-  Future<void> _startDiscoveryListener() async {
-    await _AndroidNetworkBridge.acquireMulticastLock();
-    try {
-      final socket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        kDiscoveryPort,
-        reuseAddress: true,
-      );
-      socket.broadcastEnabled = true;
-      _discoverySocket = socket;
-
-      socket.listen((event) {
-        if (event != RawSocketEvent.read) return;
-        final datagram = socket.receive();
-        if (datagram == null) return;
-        try {
-          final decoded = jsonDecode(utf8.decode(datagram.data));
-          if (decoded is! Map || decoded['app'] != 'PHINO') return;
-          if (decoded['session'] == _kAppSessionId) return;
-
-          final senderIp = datagram.address.address;
-          if (!_isUsableLocalIpv4(senderIp)) return;
-
-          final portRaw = decoded['port'];
-          final port = portRaw is int ? portRaw : kServerPort;
-          final deviceRaw = '${decoded['device'] ?? 'PHINO Sender'}'.trim();
-          final device = deviceRaw.isNotEmpty ? deviceRaw : 'PHINO Sender';
-          final filesRaw = decoded['files'];
-          final fileCount = filesRaw is int ? filesRaw : 0;
-
-          if (!mounted) return;
-          setState(() {
-            _nearbyPeers[senderIp] = _DiscoveredPeer(
-              ip: senderIp,
-              port: port,
-              device: device,
-              fileCount: fileCount,
-              lastSeen: DateTime.now(),
-            );
-          });
-        } catch (_) {}
-      });
-
-      _peerCleanupTimer = Timer.periodic(const Duration(seconds: 4), (_) {
-        if (!mounted || _nearbyPeers.isEmpty) return;
-        final cutoff = DateTime.now().subtract(const Duration(seconds: 8));
-        final expired = _nearbyPeers.entries
-            .where((e) => e.value.lastSeen.isBefore(cutoff))
-            .map((e) => e.key)
-            .toList();
-        if (expired.isNotEmpty) {
-          setState(() {
-            for (final key in expired) {
-              _nearbyPeers.remove(key);
-            }
-          });
-        }
-      });
-    } catch (_) {}
-  }
-
-  Future<Response<dynamic>> _getWithLanRouting(_ParsedEndpoint endpoint) async {
-    final useWifiBind = _isPrivateLanHost(endpoint.host);
-    bool boundToWifi = false;
-    if (useWifiBind) {
-      boundToWifi = await _AndroidNetworkBridge.bindToWifi();
-    }
-
-    try {
-      return await _dio.get<dynamic>(
-        '${endpoint.baseUrl}/list',
-        options: Options(receiveTimeout: const Duration(seconds: 8)),
-      );
-    } catch (firstError) {
-      if (boundToWifi) {
-        await _AndroidNetworkBridge.unbindNetwork();
-        return await _dio.get<dynamic>(
-          '${endpoint.baseUrl}/list',
-          options: Options(receiveTimeout: const Duration(seconds: 8)),
-        );
-      }
-      rethrow;
-    }
-  }
-
-  Future<void> _connect() async {
-    final endpoint = _parseEndpoint(_ipController.text);
-    if (endpoint == null) {
-      setState(() {
-        _hasError = true;
-        _isConnected = false;
-        _statusMessage = 'Enter a valid IP address (e.g. 192.168.1.5).';
-      });
-      return;
-    }
-
-    FocusScope.of(context).unfocus();
-    setState(() {
-      _isConnecting = true;
-      _fileList = [];
-      _isConnected = false;
-      _hasError = false;
-      _connectedEndpoint = null;
-      _statusMessage = 'Connecting to ${endpoint.host}:${endpoint.port}...';
-      _progress.clear();
-      _savedPaths.clear();
-      _savedUris.clear();
-      _savedLabels.clear();
-    });
-
-    try {
-      final response = await _getWithLanRouting(endpoint);
-      final rawData =
-          response.data is String ? jsonDecode(response.data as String) : response.data;
-      if (rawData is! List) {
-        throw const FormatException('Unexpected response from sender');
-      }
-      final list = rawData
-          .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
-
-      if (!mounted) return;
-      setState(() {
-        _fileList = list;
-        _connectedEndpoint = endpoint;
-        _isConnected = true;
-        _isConnecting = false;
-        _hasError = false;
-        _statusMessage = 'Connected! ${list.length} file(s) ready.';
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _isConnecting = false;
-        _isConnected = false;
-        _hasError = true;
-        _statusMessage = _formatDioError(e);
-      });
-    }
-  }
-
-  Future<void> _downloadFile(int index) async {
-    final endpoint = _connectedEndpoint ?? _parseEndpoint(_ipController.text);
-    if (endpoint == null || index < 0 || index >= _fileList.length) return;
-    if (_progress.containsKey(index)) return;
-
-    final rawName = '${_fileList[index]['name'] ?? 'file_$index'}';
-    final safeName = _sanitizeFileName(rawName, index);
-    final dir = await _resolveDownloadDir();
-    final savePath = await _uniqueFilePath(dir.path, safeName);
-
-    if (!mounted) return;
-    setState(() {
-      _progress[index] = 0.0;
-      _savedPaths.remove(index);
-      _savedUris.remove(index);
-      _savedLabels.remove(index);
-      _hasError = false;
-    });
-
-    try {
-      await _dio.download(
-        '${endpoint.baseUrl}/file/$index',
-        savePath,
-        onReceiveProgress: (received, total) {
-          if (!mounted) return;
-          if (total > 0) {
-            setState(() => _progress[index] = (received / total).clamp(0.0, 1.0));
-          } else {
-            setState(() => _progress[index] = -1.0);
-          }
-        },
-      );
-
-      String? contentUri;
-      String displayLabel = savePath;
-      if (Platform.isAndroid) {
-        final saved = await _AndroidNetworkBridge.saveToDownloads(
-          sourcePath: savePath,
-          fileName: p.basename(savePath),
-        );
-        if (saved != null) {
-          contentUri = saved['uri'];
-          displayLabel = saved['displayPath'] ?? 'Downloads/Phino/$safeName';
-          try {
-            await File(savePath).delete();
-          } catch (_) {}
-        }
-      }
-
-      if (!mounted) return;
-      setState(() {
-        _progress[index] = 1.0;
-        if (contentUri != null) {
-          _savedUris[index] = contentUri;
-        } else {
-          _savedPaths[index] = savePath;
-        }
-        _savedLabels[index] = displayLabel;
-      });
-    } catch (e) {
-      try {
-        final partial = File(savePath);
-        if (await partial.exists()) {
-          await partial.delete();
-        }
-      } catch (_) {}
-
-      if (!mounted) return;
-      setState(() {
-        _progress.remove(index);
-        _hasError = true;
-        _statusMessage = 'Download failed for "$safeName": ${_formatDioError(e)}';
-      });
-    }
-  }
-
-  Future<void> _downloadAll() async {
-    if (_isDownloadingAll || _fileList.isEmpty) return;
-    setState(() => _isDownloadingAll = true);
-    try {
-      for (int i = 0; i < _fileList.length; i++) {
-        if (!_savedPaths.containsKey(i) && !_savedUris.containsKey(i)) {
-          await _downloadFile(i);
-        }
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _isDownloadingAll = false);
-      }
-    }
-  }
-
-  Future<void> _openDownloaded(int index) async {
-    final uri = _savedUris[index];
-    if (uri != null) {
-      final opened = await _AndroidNetworkBridge.openContentUri(uri);
+  Future<void> _openReceivedFile(_ReceivedFileEntry entry) async {
+    if (entry.contentUri != null) {
+      final opened = await _AndroidNetworkBridge.openContentUri(entry.contentUri!);
       if (!opened && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'No app found to open this file. Saved at ${_savedLabels[index] ?? 'Downloads/Phino'}',
-            ),
-          ),
+          SnackBar(content: Text('Saved at ${entry.displayPath}')),
         );
       }
       return;
     }
 
-    final path = _savedPaths[index];
-    if (path != null) {
-      final res = await open_filex.OpenFilex.open(path);
+    if (entry.filePath != null) {
+      final res = await open_filex.OpenFilex.open(entry.filePath!);
       if (res.type != open_filex.ResultType.done && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(res.message)),
@@ -1654,255 +1578,459 @@ class _ReceiveTabState extends State<ReceiveTab> {
 
   @override
   Widget build(BuildContext context) {
-    final peers = _nearbyPeers.values.toList()
-      ..sort((a, b) => b.lastSeen.compareTo(a.lastSeen));
+    final primaryUrl = _primaryIp.isNotEmpty ? _urlForIp(_primaryIp) : '';
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (peers.isNotEmpty) ...[
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0F0F1A),
+        title: Row(
+          children: [
+            Container(
+              width: 36,
+              height: 36,
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF6F8F5),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Image.asset('assets/logo.png', fit: BoxFit.contain),
+            ),
+            const SizedBox(width: 10),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'PHINO',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 18,
+                    letterSpacing: 1.2,
+                  ),
+                ),
+                if (_deviceModel.isNotEmpty)
+                  Text(
+                    _deviceModel,
+                    style: const TextStyle(
+                      color: Color(0xFF6C63FF),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                const Text(
+                  'Developed by Galib',
+                  style: TextStyle(color: Colors.white38, fontSize: 10),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
             _Card(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Row(
+                  Row(
                     children: [
-                      Icon(Icons.radar_rounded,
-                          color: Color(0xFF00E676), size: 18),
-                      SizedBox(width: 8),
-                      Text(
-                        'Nearby Senders Found',
+                      const Text(
+                        'Shared Files',
                         style: TextStyle(
-                            color: Colors.white70,
+                          color: Colors.white70,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const Spacer(),
+                      if (_sharedFiles.isNotEmpty) ...[
+                        Text(
+                          '${_sharedFiles.length} file(s)',
+                          style: const TextStyle(
+                            color: Color(0xFF6C63FF),
+                            fontSize: 12,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        GestureDetector(
+                          onTap: _clearSharedFiles,
+                          child: const Text(
+                            'Clear',
+                            style: TextStyle(
+                              color: Colors.white54,
+                              fontSize: 12,
+                              decoration: TextDecoration.underline,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (_sharedFiles.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Center(
+                        child: Column(
+                          children: [
+                            Icon(
+                              Icons.folder_copy_outlined,
+                              color: Colors.white24,
+                              size: 40,
+                            ),
+                            SizedBox(height: 8),
+                            Text(
+                              'No files added yet — optional if only receiving from browser',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.white38, fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  else
+                    ..._sharedFiles.map(
+                      (f) => Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.insert_drive_file_rounded,
+                              color: Color(0xFF6C63FF),
+                              size: 26,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    f.name,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  Text(
+                                    _formatBytes(f.size),
+                                    style: const TextStyle(
+                                      color: Colors.white54,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Remove',
+                              icon: const Icon(
+                                Icons.close_rounded,
+                                color: Colors.white38,
+                                size: 18,
+                              ),
+                              onPressed: () => _removeSharedFile(f.id),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _pickFiles,
+                      icon: const Icon(Icons.add_rounded),
+                      label: Text(
+                        _sharedFiles.isEmpty
+                            ? 'Add Files to Share'
+                            : 'Add More Files',
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF6C63FF),
+                        side: const BorderSide(color: Color(0xFF6C63FF)),
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            _Card(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        _isHosting
+                            ? Icons.wifi_tethering_rounded
+                            : Icons.wifi_tethering_off_rounded,
+                        color: _hasError
+                            ? Colors.redAccent
+                            : (_isHosting
+                                ? const Color(0xFF00E676)
+                                : Colors.white38),
+                        size: 20,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _statusMessage,
+                          style: TextStyle(
+                            color: _hasError
+                                ? Colors.redAccent
+                                : (_isHosting
+                                    ? const Color(0xFF00E676)
+                                    : Colors.white54),
                             fontSize: 13,
-                            fontWeight: FontWeight.w600),
+                          ),
+                        ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 10),
-                  ...peers.map((peer) {
-                    return Container(
-                      margin: const EdgeInsets.only(bottom: 8),
+                  if (_isHosting) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
                       decoration: BoxDecoration(
                         color: const Color(0xFF0F0F1A),
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(
-                            color: const Color(0xFF6C63FF)
-                                .withValues(alpha: 0.35)),
+                          color: const Color(0xFF6C63FF).withValues(alpha: 0.4),
+                        ),
                       ),
-                      child: ListTile(
-                        dense: true,
-                        leading: const Icon(Icons.phone_android_rounded,
-                            color: Color(0xFF6C63FF)),
-                        title: Text(peer.device,
-                            style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w600)),
-                        subtitle: Text(
-                          '${peer.ip} • ${peer.fileCount} file(s)',
-                          style: const TextStyle(
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.public_rounded,
+                            color: Color(0xFF00E676),
+                            size: 18,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: SelectableText(
+                              primaryUrl.isNotEmpty
+                                  ? primaryUrl
+                                  : 'http://<device-ip>:$kServerPort',
+                              style: TextStyle(
+                                color: primaryUrl.isNotEmpty
+                                    ? Colors.white
+                                    : Colors.orangeAccent,
+                                fontFamily: 'monospace',
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Refresh IP',
+                            icon: const Icon(
+                              Icons.refresh_rounded,
                               color: Colors.white54,
-                              fontFamily: 'monospace',
-                              fontSize: 12),
-                        ),
-                        trailing: const Icon(Icons.arrow_forward_rounded,
-                            color: Color(0xFF00E676)),
-                        onTap: _isConnecting
-                            ? null
-                            : () {
-                                _ipController.text = peer.port == kServerPort
-                                    ? peer.ip
-                                    : '${peer.ip}:${peer.port}';
-                                _connect();
-                              },
-                      ),
-                    );
-                  }),
-                ],
-              ),
-            ),
-            const SizedBox(height: 16),
-          ],
-          _Card(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Enter Sender\'s IP',
-                    style: TextStyle(
-                        color: Colors.white70,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500)),
-                const SizedBox(height: 12),
-                Row(children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _ipController,
-                      keyboardType: TextInputType.url,
-                      textInputAction: TextInputAction.go,
-                      autocorrect: false,
-                      enableSuggestions: false,
-                      onSubmitted: (_) {
-                        if (!_isConnecting) _connect();
-                      },
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontFamily: 'monospace',
-                          fontSize: 16),
-                      decoration: InputDecoration(
-                        hintText: '192.168.1.5',
-                        hintStyle: const TextStyle(color: Colors.white24),
-                        filled: true,
-                        fillColor: const Color(0xFF0F0F1A),
-                        border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(10),
-                            borderSide: BorderSide.none),
-                        contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 14),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  ElevatedButton(
-                    onPressed: _isConnecting ? null : _connect,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF6C63FF),
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 20, vertical: 14),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10)),
-                    ),
-                    child: _isConnecting
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                                strokeWidth: 2, color: Colors.white))
-                        : const Text('Connect'),
-                  ),
-                ]),
-                if (_statusMessage.isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  Text(_statusMessage,
-                      style: TextStyle(
-                          fontSize: 12,
-                          color: _hasError
-                              ? Colors.redAccent
-                              : (_isConnected
-                                  ? const Color(0xFF00E676)
-                                  : Colors.white54))),
-                ],
-              ],
-            ),
-          ),
-          if (_fileList.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            Row(children: [
-              Text('${_fileList.length} File(s) Available',
-                  style: const TextStyle(
-                      color: Colors.white70,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500)),
-              const Spacer(),
-              TextButton.icon(
-                onPressed: _isDownloadingAll ? null : _downloadAll,
-                icon: const Icon(Icons.download_for_offline_rounded, size: 16),
-                label: Text(_isDownloadingAll ? 'Downloading...' : 'Download All'),
-                style: TextButton.styleFrom(
-                    foregroundColor: const Color(0xFF6C63FF)),
-              ),
-            ]),
-            const SizedBox(height: 8),
-            ..._fileList.asMap().entries.map((entry) {
-              final i = entry.key;
-              final file = entry.value;
-              final prog = _progress[i];
-              final isSaved =
-                  _savedPaths.containsKey(i) || _savedUris.containsKey(i);
-              final savedLabel = _savedLabels[i];
-
-              return Container(
-                margin: const EdgeInsets.only(bottom: 10),
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                    color: const Color(0xFF1C1C2E),
-                    borderRadius: BorderRadius.circular(12)),
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(children: [
-                        const Icon(Icons.insert_drive_file_rounded,
-                            color: Color(0xFF6C63FF), size: 28),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text('${file['name'] ?? 'file_$i'}',
-                                    style: const TextStyle(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.w600),
-                                    overflow: TextOverflow.ellipsis),
-                                Text(_formatBytes(file['size']),
-                                    style: const TextStyle(
-                                        color: Colors.white54, fontSize: 11)),
-                              ]),
-                        ),
-                        if (isSaved)
-                          IconButton(
-                            tooltip: 'Open file',
-                            icon: const Icon(Icons.open_in_new_rounded,
-                                color: Color(0xFF00E676), size: 22),
-                            onPressed: () => _openDownloaded(i),
-                          )
-                        else
-                          IconButton(
-                            tooltip: 'Download',
-                            icon: const Icon(Icons.download_rounded,
-                                color: Color(0xFF6C63FF), size: 22),
-                            onPressed:
-                                prog != null ? null : () => _downloadFile(i),
+                              size: 18,
+                            ),
+                            onPressed: () =>
+                                _refreshIps(allowPermissionPrompt: true),
                           ),
-                      ]),
-                      if (prog != null && !isSaved) ...[
-                        const SizedBox(height: 8),
-                        LinearProgressIndicator(
-                            value: prog >= 0 ? prog : null,
-                            backgroundColor: Colors.white12,
-                            color: const Color(0xFF6C63FF),
-                            borderRadius: BorderRadius.circular(4)),
-                        if (prog >= 0) ...[
-                          const SizedBox(height: 4),
-                          Text('${(prog * 100).toStringAsFixed(0)}%',
-                              style: const TextStyle(
-                                  color: Colors.white54, fontSize: 11)),
+                          if (primaryUrl.isNotEmpty)
+                            IconButton(
+                              tooltip: 'Copy URL',
+                              icon: const Icon(
+                                Icons.copy_rounded,
+                                color: Color(0xFF6C63FF),
+                                size: 18,
+                              ),
+                              onPressed: () => _copyUrl(primaryUrl),
+                            ),
                         ],
-                      ],
-                      if (isSaved)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Text(
-                            savedLabel != null
-                                ? 'Saved to $savedLabel'
-                                : 'Downloaded',
-                            style: const TextStyle(
-                                color: Color(0xFF00E676), fontSize: 12),
-                            overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (_localIps.length > 1) ...[
+                      const SizedBox(height: 10),
+                      const Text(
+                        'Other addresses (tap to copy):',
+                        style: TextStyle(color: Colors.white38, fontSize: 11),
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: _localIps.map((entry) {
+                          final url = _urlForIp(entry.ip);
+                          return ActionChip(
+                            backgroundColor: const Color(0xFF0F0F1A),
+                            side: BorderSide(
+                              color: entry.ip == _primaryIp
+                                  ? const Color(0xFF6C63FF)
+                                  : Colors.white12,
+                            ),
+                            label: Text(
+                              '$url (${entry.iface})',
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontFamily: 'monospace',
+                                fontSize: 11,
+                              ),
+                            ),
+                            onPressed: () => _copyUrl(url),
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                    if (primaryUrl.isEmpty) ...[
+                      const SizedBox(height: 8),
+                      const Text(
+                        'If hosting via mobile hotspot, open http://192.168.43.1:8765 (or your hotspot gateway IP:8765) in your browser.',
+                        style: TextStyle(
+                          color: Colors.orangeAccent,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ],
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 52,
+                    child: ElevatedButton.icon(
+                      onPressed: _isStarting
+                          ? null
+                          : (_isHosting ? () => _stopHost() : _startHost),
+                      icon: _isStarting
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : Icon(
+                              _isHosting
+                                  ? Icons.stop_rounded
+                                  : Icons.cast_connected_rounded,
+                            ),
+                      label: Text(
+                        _isStarting
+                            ? 'Starting...'
+                            : (_isHosting ? 'Stop Hosting' : 'Host'),
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _isHosting
+                            ? Colors.redAccent
+                            : const Color(0xFF6C63FF),
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        elevation: 0,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (_receivedFiles.isNotEmpty) ...[
+              const SizedBox(height: 16),
+              _Card(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Text(
+                          'Received from Browser',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
-                    ]),
-              );
-            }),
+                        const Spacer(),
+                        Text(
+                          '${_receivedFiles.length} file(s)',
+                          style: const TextStyle(
+                            color: Color(0xFF00E676),
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ..._receivedFiles.map(
+                      (item) => Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.download_done_rounded,
+                              color: Color(0xFF00E676),
+                              size: 24,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    item.name,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  Text(
+                                    '${_formatBytes(item.size)} • ${item.displayPath}',
+                                    style: const TextStyle(
+                                      color: Colors.white54,
+                                      fontSize: 11,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Open',
+                              icon: const Icon(
+                                Icons.open_in_new_rounded,
+                                color: Color(0xFF6C63FF),
+                                size: 20,
+                              ),
+                              onPressed: () => _openReceivedFile(item),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 16),
+            const _InfoBox(
+              icon: Icons.devices_rounded,
+              text:
+                  'Tap Host, then enter the shown http://IP:8765 address in any browser on the same Wi-Fi or hotspot to download shared files or upload files back to this device.',
+            ),
           ],
-          const SizedBox(height: 16),
-          const _InfoBox(
-            icon: Icons.wifi_rounded,
-            text:
-                'Tap a nearby sender above or ask the sender for their IP, enter it, and tap Connect.',
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -1921,8 +2049,9 @@ class _Card extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-          color: const Color(0xFF1C1C2E),
-          borderRadius: BorderRadius.circular(16)),
+        color: const Color(0xFF1C1C2E),
+        borderRadius: BorderRadius.circular(16),
+      ),
       child: child,
     );
   }
@@ -1941,17 +2070,27 @@ class _InfoBox extends StatelessWidget {
       decoration: BoxDecoration(
         color: const Color(0xFF6C63FF).withValues(alpha: 0.1),
         borderRadius: BorderRadius.circular(12),
-        border:
-            Border.all(color: const Color(0xFF6C63FF).withValues(alpha: 0.3)),
+        border: Border.all(
+          color: const Color(0xFF6C63FF).withValues(alpha: 0.3),
+        ),
       ),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Icon(icon, color: const Color(0xFF6C63FF), size: 18),
-        const SizedBox(width: 10),
-        Expanded(
-            child: Text(text,
-                style: const TextStyle(
-                    color: Colors.white54, fontSize: 12, height: 1.5))),
-      ]),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, color: const Color(0xFF6C63FF), size: 18),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              text,
+              style: const TextStyle(
+                color: Colors.white54,
+                fontSize: 12,
+                height: 1.5,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
