@@ -1,9 +1,9 @@
 # Phino
 A cross-platform file sharing application built with Flutter, designed to enable seamless peer-to-peer file transfers between Android, iOS, macOS, and PC, without the need for an external server.
 
-# 🐊 PHINO — File Sharing App
+# 🍁 PHINO — File Hosting App
 
-> **Share files instantly over WiFi. No internet needed. No cables. No limits.**
+> **Host files instantly over WiFi. No internet needed. No cables. No limits.**
 
 Built with Flutter by **Galib** — works seamlessly between Android devices.
 
